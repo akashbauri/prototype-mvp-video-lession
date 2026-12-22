@@ -7,7 +7,7 @@ from config.settings import GROQ_API_KEY, HF_TOKEN
 from services.llm_service import generate_scene_plan
 from services.studio import render
 from services.expand import extend
-from services.timing import measure, with_voice_fallback
+from services.timing import allocate, measure, with_voice_fallback
 
 st.set_page_config(page_title="AIVA • Lesson Studio", layout="wide")
 st.caption("AIVA   /   EDUCATIONAL VIDEO STUDIO")
@@ -45,17 +45,34 @@ with st.sidebar:
         )
     voice = st.selectbox(
         "Narration",
-        ["Offline voice", "Female Teacher", "Male Teacher", "Captions only"],
+        ["Female Teacher", "Male Teacher", "Offline voice", "Captions only"],
     )
     silent = voice == "Captions only"
-    if voice == "Offline voice":
-        st.caption("Local synthesis with Flite or eSpeak NG. No API key needed.")
-    elif not silent:
+    if silent:
+        st.caption("Captions stay visible throughout the lesson.")
+    elif voice == "Offline voice":
+        st.caption("Local narration with Flite or eSpeak NG.")
+    else:
         st.caption(
-            "Narration goes to Microsoft Edge TTS. If it fails, the full lesson switches to offline speech."
+            "Microsoft Edge TTS receives the narration. If unavailable, "
+            "the whole lesson switches to a generic offline voice."
         )
-    rate = st.slider("Speech speed (%)", -15, 15, 0, 5, disabled=silent)
-    burn = st.checkbox("Show captions in video", True, disabled=silent)
+    speeds = {
+        0: "1.00x — Normal (recommended)",
+        -5: "0.95x — Relaxed",
+        -10: "0.90x — Slow teaching",
+        -15: "0.85x — Very slow",
+        5: "1.05x — Slightly faster",
+        10: "1.10x — Fast",
+        15: "1.15x — Very fast",
+    }
+    speed = st.selectbox(
+        "Speech speed", list(speeds), format_func=speeds.get, disabled=silent
+    )
+    rate = 0 if silent else speed
+    if not silent:
+        st.caption("1.00x uses the voice’s default teaching rate. Try 0.90x for difficult concepts.")
+    burn = True if silent else st.checkbox("Show captions in video", True)
     music = st.checkbox("Soft background tones")
     hd = st.selectbox("Resolution", ["720p HD", "1080p Full HD"]) == "1080p Full HD"
     st.caption("2–5 minutes  ·  24 fps  ·  MP4")
@@ -64,7 +81,7 @@ with st.sidebar:
             st.text(f"{tool} · {'installed' if shutil.which(tool) else 'missing'}")
         for service, value in (("Groq", GROQ_API_KEY), ("Hugging Face", HF_TOKEN)):
             st.text(f"{service} · {'key present' if value else 'no key'}")
-        st.caption("Checks local installation and key presence only. For missing tools, put packages.txt next to app.py in the repository root and reboot.")
+        st.caption("Checks local installation and key presence only. For missing tools, put packages.txt in the repository root and reboot.")
     if st.button("Clear project"):
         state.clear()
         st.rerun()
@@ -78,16 +95,21 @@ sample = choice == "Fractions demo"
 ai = choice in ("AI planner", "Local AI (Ollama)")
 local = choice == "Local AI (Ollama)"
 target = 60 * st.select_slider(
-    "Lesson duration in minutes", [2, 3, 4, 5], value=3, disabled=sample
+    "Lesson duration in minutes",
+    options=[2, 3, 4, 5],
+    value=4 if sample else 3,
+    disabled=sample,
+    key="demo_minutes" if sample else "lesson_minutes",
+)
+st.caption(
+    f"Target {target // 60} min · About {target // 60 * 105} words at 105 words/min. "
+    "The timing check uses measured scene lengths."
 )
 provider = "Off"
 topic = ""
 if sample:
-    target = 180
     source = "Fractions demo"
-    st.info(
-        "This English demo has a fixed 3-minute target. Use Offline voice at 0% speed."
-    )
+    st.info("This 4-minute English demo works best with Offline voice at 1.00x.")
 elif ai:
     st.info(
         "Topic mode creates a new script from instructions. To keep every word of an existing lesson, choose My script."
@@ -215,9 +237,18 @@ if "plan" in state and state.get("inputs") == signature:
             "Offline voice is active for all scenes. Prepare again to retry the online voice."
         )
     original, total = state.timing
-    st.caption(
-        f"Before edits • Base {original:.1f}s  ·  Added {total-original:.1f}s  ·  Export {target}s. Small differences are fitted by pacing."
-    )
+    st.caption("Measured before edits")
+    first, second, third = st.columns(3)
+    first.metric("Original duration", f"{original:.1f} sec")
+    second.metric("Additional content", f"{max(0, total-original):.1f} sec")
+    third.metric("Target duration", f"{target // 60} min")
+    st.progress(min(1.0, total / target))
+    if total > target:
+        st.warning(f"Over target by {total-target:.1f}s. Shorten editable scenes or choose a longer lesson.")
+    elif total < target * 0.90:
+        st.warning("Consider adding an example or a short practice question.")
+    else:
+        st.caption("Check the edited narration below to verify the final timing.")
     refs = {
         s["reference"]["url"]: s["reference"] for s in state.plan if "reference" in s
     }
@@ -273,7 +304,7 @@ if "plan" in state and state.get("inputs") == signature:
                 scene["visual_type"] = st.selectbox(
                     "Visual",
                     types,
-                    index=types.index(scene["visual_type"]),
+                    index=types.index(scene["visual_type"]) if scene["visual_type"] in types else types.index("animated_text"),
                     format_func=lambda t: labels.get(t, t.title()),
                     key="v" + key,
                 )
@@ -355,9 +386,34 @@ if "plan" in state and state.get("inputs") == signature:
                         )
         edited.append(scene)
     words = sum(len(item["narration"].split()) for item in edited)
-    st.caption(
-        f"{words} words • {words/130:.1f} minutes at 130 words per minute. Final timing uses the selected voice."
-    )
+    st.subheader("3   Check lesson quality")
+    a, b, c = st.columns(3)
+    a.metric("Total words", words)
+    b.metric("Estimated duration", f"{words / 105:.1f} min")
+    c.metric("Total scenes", len(edited))
+    st.caption("The estimate assumes 105 words per minute. Check timing after editing.")
+
+    def check_timing(selected):
+        times = [
+            measure(scene, language, selected, rate, state.audio_cache)[1]
+            for scene in edited
+        ]
+        allocate(times, target)
+        return sum(times)
+
+    if st.button("Check narration timing"):
+        try:
+            with st.spinner("Checking scene lengths and pauses..."):
+                seconds, state.actual_voice = with_voice_fallback(
+                    state.actual_voice, check_timing, st.warning
+                )
+            st.success(
+                f"{state.actual_voice} · {seconds:.1f}s of content · "
+                f"{max(0, target-seconds):.1f}s of extra pauses"
+            )
+        except (ValueError, RuntimeError) as exc:
+            st.error(str(exc))
+
     script = json.dumps(edited, ensure_ascii=False, indent=2)
     transcript = source if choice == "My script" else ""
     for scene in edited:
@@ -382,6 +438,7 @@ if "plan" in state and state.get("inputs") == signature:
         try:
 
             def export(selected):
+                check_timing(selected)
                 return render(
                     edited,
                     language,
